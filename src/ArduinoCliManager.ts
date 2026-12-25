@@ -5,9 +5,13 @@ import * as path from 'path';
 import * as fsPromises from 'fs/promises';
 import * as fs from 'fs';
 import * as https from 'https';
+import * as net from 'net';
 import * as os from 'os';
 
 const execAsync = promisify(exec);
+
+// mDNS discovery queries every 30 seconds; this allows three attempts.
+const NETWORK_DISCOVERY_TIMEOUT = '70s';
 
 export type OutdatedItem = {
     id: string;
@@ -752,17 +756,58 @@ export class ArduinoCliManager {
         return this.runCliCommandStream(args, token);
     }
 
-    public async upload(fqbn: string, port: string, sketchPath: string, token?: vscode.CancellationToken): Promise<{ stdout: string, stderr: string }> {
+    public async upload(fqbn: string, port: string, sketchPath: string, token?: vscode.CancellationToken): Promise<void> {
         const configArg = await this.getConfigFileArg();
         const additionalUrlsArgs = this.getAdditionalUrlsArgs();
-        const args = ['compile', '--upload', '--no-color', ...configArg, ...additionalUrlsArgs, '-b', fqbn, '-p', port, sketchPath];
+        const isNetworkPort = net.isIP(port) !== 0;
+        const networkArgs = isNetworkPort ? ['--protocol', 'network', '--discovery-timeout', NETWORK_DISCOVERY_TIMEOUT] : [];
+        const args = ['compile', '--upload', '--no-color', ...configArg, ...additionalUrlsArgs, '-b', fqbn, '-p', port, ...networkArgs, sketchPath];
 
         const config = vscode.workspace.getConfiguration('vs-arduino');
         const sketchbookPath = config.get<string>('sketchbookPath');
         if (sketchbookPath) {
             args.push('--libraries', path.join(sketchbookPath, 'libraries'));
         }
-        return this.runCliCommandStream(args, token);
+
+        if (isNetworkPort) {
+            this.outputChannel.appendLine('[Upload] Network port: continuing in the terminal, where arduino-cli can ask for a password.');
+            return this.runCliCommandInTerminal('Network Upload', args, token);
+        }
+        await this.runCliCommandStream(args, token);
+    }
+
+    // arduino-cli only prompts for upload fields, such as an OTA password, when stdin is a terminal.
+    private async runCliCommandInTerminal(name: string, args: string[], token?: vscode.CancellationToken): Promise<void> {
+        const config = vscode.workspace.getConfiguration('vs-arduino');
+        const cliPath = config.get<string>('arduinoCliPath') || 'arduino-cli';
+        const dataDir = config.get<string>('arduinoDataDir');
+        const options = dataDir ? { env: { ARDUINO_DIRECTORIES_USER: dataDir } } : undefined;
+
+        const task = new vscode.Task({ type: 'process' }, vscode.TaskScope.Workspace, name, 'VS Arduino', new vscode.ProcessExecution(cliPath, args, options), []);
+        task.presentationOptions = { reveal: vscode.TaskRevealKind.Always, focus: true, panel: vscode.TaskPanelKind.Dedicated };
+
+        if (token?.isCancellationRequested) { throw new vscode.CancellationError(); }
+        const execution = await vscode.tasks.executeTask(task);
+
+        const listeners: vscode.Disposable[] = [];
+        try {
+            const exitCode = await new Promise<number | undefined>(resolve => {
+                listeners.push(
+                    vscode.tasks.onDidEndTaskProcess(e => { if (e.execution === execution) { resolve(e.exitCode); } }),
+                    vscode.tasks.onDidEndTask(e => { if (e.execution === execution) { resolve(undefined); } })
+                );
+                if (token) {
+                    listeners.push(token.onCancellationRequested(() => execution.terminate()));
+                    if (token.isCancellationRequested) { execution.terminate(); }
+                }
+            });
+            if (token?.isCancellationRequested) { throw new vscode.CancellationError(); }
+            if (exitCode !== 0) {
+                throw new Error(exitCode === undefined ? 'Command did not run to completion' : `Command failed with exit code ${exitCode}`);
+            }
+        } finally {
+            listeners.forEach(listener => listener.dispose());
+        }
     }
 
     private killProcess(child: ChildProcess): void {
